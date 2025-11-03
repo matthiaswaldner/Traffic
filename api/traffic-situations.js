@@ -11,16 +11,6 @@ function buildUserAgent() {
   return `${owner}/${repo} (contact: ${email})`;
 }
 
-function parseRange(rangeParam) {
-  if (!rangeParam || typeof rangeParam !== "string") return undefined;
-  const m = /^([0-9]+)([smhd])$/.exec(rangeParam.trim());
-  if (!m) return undefined;
-  const n = parseInt(m[1], 10);
-  const unit = m[2];
-  const ms = unit === "s" ? n*1000 : unit === "m" ? n*60000 : unit === "h" ? n*3600000 : n*86400000;
-  return new Date(Date.now() - ms).toISOString();
-}
-
 const SOAP_BODY = `<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
   <soap:Body>
@@ -51,10 +41,11 @@ export default async function handler(req, res) {
 
   try {
     const token = process.env.OTD_API_TOKEN;
-    if (!token) return res.status(500).json({ error: "Server not configured: missing OTD_API_TOKEN" });
+    if (!token) {
+      return res.status(500).json({ error: "Server not configured: missing OTD_API_TOKEN" });
+    }
 
-    const fromRange = parseRange(req.query.range);
-    const since = typeof req.query.since === "string" ? req.query.since : fromRange;
+    // Format auswählen (default json). Keine Zeit-/Range-Filter.
     const fmt = (typeof req.query.format === "string" ? req.query.format : "json").toLowerCase();
 
     const headers = {
@@ -62,24 +53,25 @@ export default async function handler(req, res) {
       SOAPAction: SOAP_ACTION,
       "Content-Type": "text/xml; charset=utf-8",
       "User-Agent": buildUserAgent(),
+      // WICHTIG: Kein If-Modified-Since, damit unbeschränkt/ungefiltert abgerufen wird
     };
-    if (since) headers["If-Modified-Since"] = since;
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 18000);
-
+    // WICHTIG: Kein AbortController/Timeout -> unbeschränkter Abruf (Plattform-Grenzen ausgenommen)
     let upstream;
     try {
-      upstream = await fetch(ENDPOINT, { method: "POST", headers, body: SOAP_BODY, signal: controller.signal });
+      upstream = await fetch(ENDPOINT, {
+        method: "POST",
+        headers,
+        body: SOAP_BODY,
+      });
     } catch (err) {
-      clearTimeout(timeout);
       return res.status(502).json({ error: "Upstream fetch failed", detail: String(err) });
     }
-    clearTimeout(timeout);
 
     const status = upstream.status;
     const text = await upstream.text();
 
+    // Fehler vom Upstream 1:1 (wahlweise als XML weiterreichen)
     if (status >= 400) {
       if (fmt === "xml") {
         res.setHeader("Content-Type", "application/xml; charset=utf-8");
@@ -93,6 +85,9 @@ export default async function handler(req, res) {
       }
     }
 
+    // Erfolgsfall: kein Cache-Header (no-store), damit immer frisch geladen wird
+    res.setHeader("Cache-Control", "no-store");
+
     if (fmt === "xml") {
       res.setHeader("Content-Type", "application/xml; charset=utf-8");
       return res.status(status).send(text);
@@ -100,9 +95,9 @@ export default async function handler(req, res) {
 
     try {
       const parsed = await parseStringPromise(text, { explicitArray: false, mergeAttrs: true });
-      res.setHeader("Cache-Control", "s-maxage=30, stale-while-revalidate=60");
       return res.status(status).json({ ok: true, status, data: parsed });
     } catch {
+      // Falls das XML mal nicht sauber ist, Raw zurückgeben
       return res.status(200).json({ ok: true, status, raw: text });
     }
   } catch (e) {
